@@ -125,7 +125,7 @@ impl Session {
                 let keypair = crypto::Keypair::generate();
 
                 // send our public key with algorithm to service
-                let public_bytes = keypair.public.to_bytes_be();
+                let public_bytes = keypair.public_bytes();
                 let bytes_arg = Variant(Box::new(public_bytes) as Box<dyn RefArg>);
                 let (out, path) = p.open_session(ALGORITHM_DH, bytes_arg)?;
 
@@ -327,6 +327,16 @@ mod crypto {
             }
         }
 
+        /// The public key as the 128 big-endian bytes of the 1024-bit group. `to_bytes_be` drops
+        /// leading zero bytes, so about one key in 256 would otherwise be sent as 127 bytes or
+        /// fewer, which KWallet refuses with "Client public key size is invalid".
+        pub(super) fn public_bytes(&self) -> Vec<u8> {
+            let bytes = self.public.to_bytes_be();
+            let mut padded = vec![0; 128 - bytes.len()];
+            padded.extend(bytes);
+            padded
+        }
+
         pub(super) fn derive_shared(&self, server_public_key_bytes: &[u8]) -> AesKey {
             // Derive the shared secret the server and us.
             let server_public_key = BigUint::from_bytes_be(server_public_key_bytes);
@@ -406,6 +416,20 @@ mod test {
     use crate::ss::SS_DBUS_PATH;
 
     use super::*;
+
+    #[cfg(any(feature = "crypto-rust", feature = "crypto-openssl"))]
+    #[test]
+    fn public_key_bytes_keep_leading_zeros() {
+        use num::{bigint::BigUint, traits::One};
+        let keypair = crypto::Keypair {
+            private: BigUint::one(),
+            public: BigUint::from(0x0102u32),
+        };
+        let bytes = keypair.public_bytes();
+        assert_eq!(bytes.len(), 128);
+        assert_eq!(&bytes[126..], &[1, 2]);
+        assert!(bytes[..126].iter().all(|byte| *byte == 0));
+    }
 
     #[test]
     fn should_create_plain_session() {
