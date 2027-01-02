@@ -197,6 +197,26 @@ pub(crate) enum LockAction {
     Unlock,
 }
 
+/// Make a first call that is harmless, before the `OpenSession` call.
+///
+/// gnome-keyring sometimes handles the first message of a new connection
+/// before it has registered the sender as a client. If that message is
+/// `OpenSession`, gnome-keyring aborts, and it comes back with every
+/// collection locked. Once the first message has been answered, the sender
+/// is registered.
+///
+/// Any answer will do, even an error: whatever is wrong, `OpenSession` will
+/// report it. Only if there is no answer in time is the error returned, so
+/// that a service that hangs is not waited for twice.
+fn introduce(connection: &Connection) -> Result<(), Error> {
+    let ping: Result<(), dbus::Error> =
+        new_proxy(connection, SS_DBUS_PATH).method_call("org.freedesktop.DBus.Peer", "Ping", ());
+    match ping {
+        Err(e) if e.name() == Some("org.freedesktop.DBus.Error.NoReply") => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
 impl SecretService {
     /// Connect to the DBus and return a new [SecretService] instance.
     ///
@@ -209,6 +229,7 @@ impl SecretService {
     }
 
     fn with_connection(connection: Connection, encryption: EncryptionType) -> Result<Self, Error> {
+        introduce(&connection)?;
         let session = Session::new(new_proxy(&connection, SS_DBUS_PATH), encryption)?;
         Ok(SecretService {
             connection,
@@ -262,8 +283,9 @@ impl SecretService {
     /// libdbus treats the process as setuid.
     ///
     /// The timeout does not cover opening the socket (a blocking `connect()`),
-    /// nor the `OpenSession` call to the Secret Service that follows, which has
-    /// the same 2 second limit as every other Secret Service call.
+    /// nor the `Ping` and `OpenSession` calls to the Secret Service that follow,
+    /// which each have the same 2 second limit as every other Secret Service
+    /// call.
     ///
     /// Prompts block indefinitely, as with [`connect`](SecretService::connect).
     pub fn connect_with_connection_timeout(
@@ -494,5 +516,22 @@ mod test {
         let paths: Vec<Path> = collections.iter().map(|c| c.path.clone()).collect();
         ss.lock_unlock_all(LockAction::Lock, paths.clone()).unwrap();
         ss.lock_unlock_all(LockAction::Unlock, paths).unwrap();
+    }
+
+    #[test]
+    #[ignore] // takes a while, and a failure crashes the keyring service
+    fn should_not_crash_the_service_with_many_connections() {
+        let clients: Vec<_> = (0..3)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    for _ in 0..3000 {
+                        SecretService::connect(EncryptionType::Plain).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for client in clients {
+            client.join().unwrap();
+        }
     }
 }
